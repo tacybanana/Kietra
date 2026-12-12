@@ -171,11 +171,11 @@ export function groundLiteralCompanionOutput(
 }
 
 // ponytail: small fixed filler list (EN + common ID); idioms/sarcasm need the LLM path.
-const FILLER_PATTERN = /\b(?:u+m+|u+h+|uhm|erm|e+h+m*|hmm+|ah+|anu|you know|i mean)\b[,.]?\s*/gi;
+const FILLER_PATTERN = /,?\s*\b(?:u+m+|u+h+|uhm|erm|e+h+m*|hmm+|ah+|anu|you know|i mean)\b,?/gi;
 
 function stripFillers(text: string): string {
   const cleaned = text
-    .replace(FILLER_PATTERN, '')
+    .replace(FILLER_PATTERN, ' ')
     .replace(/\s+([,.!?])/g, '$1')
     .replace(/^[\s,.]+/, '')
     .replace(/\s{2,}/g, ' ')
