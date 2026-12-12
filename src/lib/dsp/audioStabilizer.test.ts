@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SENSORY_PROFILES } from '../../types/kietra';
 import type { AudioBufferLike } from './acousticAnalyzer';
-import { stabilizeAndVerifyAudio } from './audioStabilizer';
+import { stabilizeAndVerifyAudio, stabilizeAudioBuffer } from './audioStabilizer';
 import { encodeAudioBufferToWav, encodeAudioBufferToWavBlob } from './wavEncoder';
 import { calculateSensoryStressScore } from '../scoring/sensoryScorer';
 
@@ -198,4 +198,180 @@ test('Test 4 (WAV encoder validation): writes valid RIFF/WAVE 16-bit PCM header,
   const wavBlob = encodeAudioBufferToWavBlob(stereo);
   assert.equal(wavBlob.size, expectedByteLength);
   assert.equal(wavBlob.type, 'audio/wav');
+});
+
+test('Test 5 (NaN/Infinity closed-loop sanitization): produces finite report metrics and waveforms', async () => {
+  const samples = generateSine(3.0, 440, 0.05);
+  const spikeGain = 10 ** (18 / 20);
+  const spikeStart = Math.round(1.5 * SAMPLE_RATE);
+  const spikeEnd = Math.round(1.65 * SAMPLE_RATE);
+  for (let i = spikeStart; i < spikeEnd; i++) {
+    samples[i] *= spikeGain;
+  }
+  samples[250] = Number.NaN;
+  samples[5000] = Number.POSITIVE_INFINITY;
+  samples[40000] = Number.NEGATIVE_INFINITY;
+
+  const result = await stabilizeAndVerifyAudio(
+    createMonoBuffer(samples),
+    SENSORY_PROFILES.autism_spd,
+    { bucketCount: 60 }
+  );
+
+  const { report, beforeAnalysis, afterAnalysis } = result;
+  assert.ok(Number.isFinite(beforeAnalysis.peakDb));
+  assert.ok(Number.isFinite(beforeAnalysis.rmsDb));
+  assert.ok(Number.isFinite(beforeAnalysis.noiseFloorDb));
+  assert.ok(Number.isFinite(afterAnalysis.peakDb));
+  assert.ok(Number.isFinite(afterAnalysis.rmsDb));
+  assert.ok(Number.isFinite(afterAnalysis.noiseFloorDb));
+  assert.ok(Number.isFinite(report.beforeScore));
+  assert.ok(Number.isFinite(report.afterScore));
+  assert.ok(Number.isFinite(report.peakReductionDb));
+  assert.ok(
+    report.waveform.every(
+      (b) => Number.isFinite(b.rawPeak) && Number.isFinite(b.stabilizedPeak) && Number.isFinite(b.timeSec)
+    )
+  );
+});
+
+test('Test 6 (Anti-phase stereo peak detection & stabilization): per-channel peak is measured and reduced', async () => {
+  const left = generateSine(3.0, 440, 0.05);
+  const spikeGain = 10 ** (24 / 20); // ~ 0.79 peak (> -3 dBFS)
+  const spikeStart = Math.round(1.5 * SAMPLE_RATE);
+  const spikeEnd = Math.round(1.7 * SAMPLE_RATE);
+  for (let i = spikeStart; i < spikeEnd; i++) {
+    left[i] *= spikeGain;
+  }
+  const right = new Float32Array(left.length);
+  for (let i = 0; i < left.length; i++) {
+    right[i] = -left[i];
+  }
+
+  const thresholds = SENSORY_PROFILES.autism_spd;
+  const result = await stabilizeAndVerifyAudio(createStereoBuffer(left, right), thresholds, {
+    bucketCount: 60,
+  });
+
+  assert.ok(
+    result.beforeAnalysis.peakDb > -3,
+    `Expected loud anti-phase peakDb > -3 dBFS, got ${result.beforeAnalysis.peakDb}`
+  );
+  assert.ok(
+    result.report.peakReductionDb > 0,
+    `Expected peakReductionDb > 0 on anti-phase stereo, got ${result.report.peakReductionDb}`
+  );
+  assert.ok(
+    result.afterAnalysis.peakDb <= thresholds.limiterCeilingDb + 0.05,
+    `Expected stabilized peakDb <= ${thresholds.limiterCeilingDb} dBFS, got ${result.afterAnalysis.peakDb}`
+  );
+});
+
+test('Test 7 (OfflineAudioContext post-render clamp and error fallback)', async () => {
+  const globalObj = globalThis as { OfflineAudioContext?: unknown };
+  const originalOfflineCtx = globalObj.OfflineAudioContext;
+  const thresholds = SENSORY_PROFILES.autism_spd; // limiterCeilingDb = -3
+  const ceilingLinear = 10 ** (thresholds.limiterCeilingDb / 20);
+
+  try {
+    // Part A: mock OfflineAudioContext returning overshooting + non-finite samples
+    class MockOvershootingOfflineAudioContext {
+      destination = {};
+      private numChannels: number;
+      private len: number;
+      private sr: number;
+
+      constructor(numChannels: number, length: number, sampleRate: number) {
+        this.numChannels = numChannels;
+        this.len = length;
+        this.sr = sampleRate;
+      }
+
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = Array.from({ length: channels }, () => new Float32Array(length));
+        return {
+          sampleRate,
+          length,
+          duration: length / sampleRate,
+          numberOfChannels: channels,
+          getChannelData: (ch: number) => data[ch],
+          copyToChannel: (src: Float32Array, ch: number) => {
+            data[ch].set(src);
+          },
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          connect() {},
+          start() {},
+        };
+      }
+
+      createBiquadFilter() {
+        return {
+          type: 'lowpass',
+          frequency: { value: 0 },
+          Q: { value: 0 },
+          gain: { value: 0 },
+          connect() {},
+        };
+      }
+
+      createDynamicsCompressor() {
+        return {
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect() {},
+        };
+      }
+
+      async startRendering(): Promise<AudioBufferLike> {
+        const ch0 = new Float32Array(this.len);
+        ch0[0] = 0.98;
+        ch0[1] = -0.95;
+        ch0[2] = Number.NaN;
+        return createMonoBuffer(ch0, this.sr);
+      }
+    }
+
+    globalObj.OfflineAudioContext = MockOvershootingOfflineAudioContext;
+    const input = createMonoBuffer(generateSine(0.05, 440, 0.2));
+    const clamped = await stabilizeAudioBuffer(input, thresholds);
+    const outData = clamped.getChannelData(0);
+    assert.ok(outData[0] <= ceilingLinear + 1e-6, `Expected positive sample clamped <= ${ceilingLinear}`);
+    assert.ok(outData[1] >= -ceilingLinear - 1e-6, `Expected negative sample clamped >= -${ceilingLinear}`);
+    assert.equal(outData[2], 0, 'Expected NaN rendered sample clamped to 0');
+
+    // Part B: mock OfflineAudioContext rejecting constructor parameters -> fallback to deterministic PCM
+    class MockRejectingOfflineAudioContext {
+      constructor() {
+        throw new RangeError('Unsupported sample rate');
+      }
+    }
+
+    globalObj.OfflineAudioContext = MockRejectingOfflineAudioContext;
+    const loudSamples = generateSine(0.5, 440, 0.95);
+    const fallbackOut = await stabilizeAudioBuffer(createMonoBuffer(loudSamples), thresholds);
+    const fallbackData = fallbackOut.getChannelData(0);
+    let maxAbs = 0;
+    for (let i = 0; i < fallbackData.length; i++) {
+      const absVal = Math.abs(fallbackData[i]);
+      if (absVal > maxAbs) maxAbs = absVal;
+    }
+    assert.ok(
+      maxAbs <= ceilingLinear + 1e-6,
+      `Expected deterministic fallback peak <= ${ceilingLinear}, got ${maxAbs}`
+    );
+  } finally {
+    if (originalOfflineCtx === undefined) {
+      delete globalObj.OfflineAudioContext;
+    } else {
+      globalObj.OfflineAudioContext = originalOfflineCtx;
+    }
+  }
 });

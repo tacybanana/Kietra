@@ -187,3 +187,92 @@ test('Test 5: waveform buckets are normalized [0, 1] and aligned with detected e
     'Expected calm region buckets to have hasTrigger=false'
   );
 });
+
+test('Test 6: NaN and +/-Infinity PCM samples are sanitized without corrupting metrics', () => {
+  const monoSamples = generateSine(2.0, 440, 0.1);
+  monoSamples[100] = Number.NaN;
+  monoSamples[12345] = Number.POSITIVE_INFINITY;
+  monoSamples[54321] = Number.NEGATIVE_INFINITY;
+
+  const monoResult = analyzeAudioBuffer(
+    createMonoBuffer(monoSamples),
+    SENSORY_PROFILES.autism_spd,
+    { bucketCount: 60 }
+  );
+
+  assert.ok(Number.isFinite(monoResult.peakDb), `Expected finite peakDb, got ${monoResult.peakDb}`);
+  assert.ok(Number.isFinite(monoResult.rmsDb), `Expected finite rmsDb, got ${monoResult.rmsDb}`);
+  assert.ok(
+    Number.isFinite(monoResult.noiseFloorDb),
+    `Expected finite noiseFloorDb, got ${monoResult.noiseFloorDb}`
+  );
+  assert.ok(
+    monoResult.peakDb > -21 && monoResult.peakDb < -19,
+    `Expected peakDb near -20 dBFS, got ${monoResult.peakDb}`
+  );
+  assert.ok(
+    monoResult.waveform.every(
+      (b) => Number.isFinite(b.rawPeak) && b.rawPeak >= 0 && b.rawPeak <= 1 && Number.isFinite(b.timeSec)
+    ),
+    'Expected all waveform buckets to remain finite and normalized'
+  );
+
+  const left = generateSine(1.0, 440, 0.1);
+  const right = generateSine(1.0, 440, 0.1);
+  right[500] = Number.NaN;
+  right[1000] = Number.POSITIVE_INFINITY;
+  const stereoResult = analyzeAudioBuffer(
+    createStereoBuffer(left, right),
+    SENSORY_PROFILES.autism_spd,
+    { bucketCount: 40 }
+  );
+  assert.ok(Number.isFinite(stereoResult.peakDb));
+  assert.ok(Number.isFinite(stereoResult.rmsDb));
+  assert.ok(Number.isFinite(stereoResult.noiseFloorDb));
+});
+
+test('Test 7: hard-panned and anti-phase stereo tracks report per-channel peakDb and rawPeak', () => {
+  const amplitude = 0.8;
+  const expectedPeakDb = 20 * Math.log10(amplitude); // ~ -1.94 dBFS
+
+  // Hard-panned stereo: loud left channel, silent right channel
+  const hardLeft = generateSine(1.0, 440, amplitude);
+  const hardRight = new Float32Array(hardLeft.length);
+  const hardPannedResult = analyzeAudioBuffer(
+    createStereoBuffer(hardLeft, hardRight),
+    SENSORY_PROFILES.autism_spd,
+    { bucketCount: 40 }
+  );
+
+  assert.ok(
+    Math.abs(hardPannedResult.peakDb - expectedPeakDb) < 0.2,
+    `Expected hard-panned peakDb near ${expectedPeakDb.toFixed(2)} dBFS, got ${hardPannedResult.peakDb}`
+  );
+  const hardMaxRawPeak = Math.max(...hardPannedResult.waveform.map((b) => b.rawPeak));
+  assert.ok(
+    hardMaxRawPeak >= 0.78,
+    `Expected hard-panned rawPeak near ${amplitude}, got ${hardMaxRawPeak}`
+  );
+
+  // Anti-phase stereo: L = +x, R = -x (mono downmix cancels to 0)
+  const antiLeft = generateSine(1.0, 440, amplitude);
+  const antiRight = new Float32Array(antiLeft.length);
+  for (let i = 0; i < antiLeft.length; i++) {
+    antiRight[i] = -antiLeft[i];
+  }
+  const antiPhaseResult = analyzeAudioBuffer(
+    createStereoBuffer(antiLeft, antiRight),
+    SENSORY_PROFILES.autism_spd,
+    { bucketCount: 40 }
+  );
+
+  assert.ok(
+    Math.abs(antiPhaseResult.peakDb - expectedPeakDb) < 0.2,
+    `Expected anti-phase peakDb near ${expectedPeakDb.toFixed(2)} dBFS (not -120 dBFS), got ${antiPhaseResult.peakDb}`
+  );
+  const antiMaxRawPeak = Math.max(...antiPhaseResult.waveform.map((b) => b.rawPeak));
+  assert.ok(
+    antiMaxRawPeak >= 0.78,
+    `Expected anti-phase rawPeak near ${amplitude} (not 0), got ${antiMaxRawPeak}`
+  );
+});
