@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "tsc --rootDir src --module commonjs --moduleResolution node --target es2022 --esModuleInterop --skipLibCheck --outDir .next/kietra-test src/lib/dsp/acousticAnalyzer.test.ts src/lib/dsp/audioStabilizer.test.ts src/lib/visual/frameAnalyzer.test.ts && node --test .next/kietra-test/lib/dsp/acousticAnalyzer.test.js .next/kietra-test/lib/dsp/audioStabilizer.test.js .next/kietra-test/lib/visual/frameAnalyzer.test.js"
+    "test": "tsc --rootDir src --module commonjs --moduleResolution node --target es2022 --esModuleInterop --skipLibCheck --outDir .next/kietra-test src/lib/dsp/acousticAnalyzer.test.ts src/lib/dsp/audioStabilizer.test.ts src/lib/visual/frameAnalyzer.test.ts src/lib/ai/literalPrompt.test.ts && node --test .next/kietra-test/lib/dsp/acousticAnalyzer.test.js .next/kietra-test/lib/dsp/audioStabilizer.test.js .next/kietra-test/lib/visual/frameAnalyzer.test.js .next/kietra-test/lib/ai/literalPrompt.test.js"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
