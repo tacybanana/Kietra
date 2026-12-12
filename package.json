@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "tsc --rootDir src --module commonjs --moduleResolution node --target es2022 --esModuleInterop --skipLibCheck --outDir .next/kietra-test src/lib/dsp/acousticAnalyzer.test.ts && node --test .next/kietra-test/lib/dsp/acousticAnalyzer.test.js"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
