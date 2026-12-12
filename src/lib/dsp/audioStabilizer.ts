@@ -10,16 +10,16 @@ import { buildSensoryAuditReport } from '../scoring/sensoryScorer';
 /**
  * Deterministic Audio Sensory Stabilizer (Zero LLM)
  *
- * DSP Signal Chain (Browser OfflineAudioContext & Pure-TS Fallback):
+ * DSP Signal Chain (Browser OfflineAudioContext with Post-Render Clamp & Pure-TS Fallback):
  * 1. High-pass Biquad Filter: f0 = 80 Hz, Q = 0.707 (removes low-frequency rumble/DC offset).
  * 2. Peaking Biquad Filter:   f0 = 3500 Hz, Q = 1.2, gain = thresholds.harshFreqCutDb
  *    (attenuates piercing 2-6 kHz vocal sibilance & mic harshness).
  * 3. Dynamics Compressor:     threshold = clamp(thresholds.limiterCeilingDb - 17, -24, -16) dBFS,
- *    knee = 6 dB, ratio = 8:1, attack = 3 ms, release = 150 ms, 5 ms lookahead
+ *    knee = 6 dB, ratio = 8:1, attack = 3 ms, release = 150 ms (5 ms lookahead in Pure-TS fallback)
  *    (tames sudden spikes without distorting calm <= -24 dBFS baseline audio).
  * 4. Peak Limiter:            threshold = thresholds.limiterCeilingDb,
- *    knee = 0 dB, ratio = 20:1, attack = 1 ms, release = 50 ms + strict ceiling clamp
- *    (guarantees output peaks never exceed thresholds.limiterCeilingDb).
+ *    knee = 0 dB, ratio = 20:1, attack = 1 ms, release = 50 ms + deterministic per-channel ceiling clamp
+ *    (guarantees output peaks never exceed thresholds.limiterCeilingDb even with Web Audio auto-makeup gain).
  */
 
 export interface StabilizeAndVerifyResult {
@@ -256,8 +256,29 @@ function createAudioBufferLike(channels: Float32Array[], sampleRate: number): Au
 }
 
 /**
+ * Deterministic per-channel hard-clamp pass at `ceilingLinear` (also sanitizes non-finite samples).
+ */
+function clampBufferInPlace(buffer: AudioBufferLike, ceilingLinear: number): void {
+  const safeCeiling = Number.isFinite(ceilingLinear) && ceilingLinear >= 0 ? ceilingLinear : 1;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const channelData = buffer.getChannelData(ch);
+    for (let i = 0; i < channelData.length; i++) {
+      const sample = channelData[i];
+      if (!Number.isFinite(sample)) {
+        channelData[i] = 0;
+      } else if (sample > safeCeiling) {
+        channelData[i] = safeCeiling;
+      } else if (sample < -safeCeiling) {
+        channelData[i] = -safeCeiling;
+      }
+    }
+  }
+}
+
+/**
  * Pure-TypeScript deterministic implementation of the Kietra DSP stabilization chain.
- * Used in Node.js verification and as a fallback when Web Audio `OfflineAudioContext` is unavailable.
+ * Used in headless/Node verification and as an automatic fallback when Web Audio
+ * `OfflineAudioContext` is unavailable or rejects buffer parameters (e.g. sample rate or channels).
  */
 export function stabilizePcmDeterministic(
   buffer: AudioBufferLike,
@@ -314,8 +335,10 @@ export function stabilizePcmDeterministic(
 }
 
 /**
- * Stabilizes audio using the browser Web Audio `OfflineAudioContext` DSP graph when available,
- * falling back to `stabilizePcmDeterministic` in headless/Node environments.
+ * Stabilizes audio using the browser Web Audio `OfflineAudioContext` DSP graph when available.
+ * Runs a post-render deterministic per-channel hard-clamp pass at `thresholds.limiterCeilingDb`
+ * so peaks can never overshoot due to compressor auto-makeup gain, and falls back cleanly to
+ * `stabilizePcmDeterministic` if `OfflineAudioContext` is unavailable or rejects buffer parameters.
  */
 export async function stabilizeAudioBuffer(
   buffer: AudioBufferLike,
@@ -332,56 +355,65 @@ export async function stabilizeAudioBuffer(
     return stabilizePcmDeterministic(buffer, thresholds);
   }
 
-  const offlineCtx = new OfflineCtx(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
-  const audioBuffer = offlineCtx.createBuffer(
-    buffer.numberOfChannels,
-    buffer.length,
-    buffer.sampleRate
-  );
+  try {
+    const offlineCtx = new OfflineCtx(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    const audioBuffer = offlineCtx.createBuffer(
+      buffer.numberOfChannels,
+      buffer.length,
+      buffer.sampleRate
+    );
 
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const copy = new Float32Array(src.length);
-    copy.set(src);
-    audioBuffer.copyToChannel(copy, ch);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const src = buffer.getChannelData(ch);
+      const copy = new Float32Array(src.length);
+      for (let i = 0; i < src.length; i++) {
+        copy[i] = Number.isFinite(src[i]) ? src[i] : 0;
+      }
+      audioBuffer.copyToChannel(copy, ch);
+    }
+
+    const source = offlineCtx.createBufferSource();
+    source.buffer = audioBuffer;
+
+    const highpass = offlineCtx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = HIGHPASS_HZ;
+    highpass.Q.value = HIGHPASS_Q;
+
+    const harshCut = offlineCtx.createBiquadFilter();
+    harshCut.type = 'peaking';
+    harshCut.frequency.value = HARSH_PEAK_HZ;
+    harshCut.Q.value = HARSH_PEAK_Q;
+    harshCut.gain.value = thresholds.harshFreqCutDb;
+
+    const compressor = offlineCtx.createDynamicsCompressor();
+    compressor.threshold.value = computeCompressorThresholdDb(thresholds);
+    compressor.knee.value = COMPRESSOR_KNEE_DB;
+    compressor.ratio.value = COMPRESSOR_RATIO;
+    compressor.attack.value = COMPRESSOR_ATTACK_SEC;
+    compressor.release.value = COMPRESSOR_RELEASE_SEC;
+
+    const limiter = offlineCtx.createDynamicsCompressor();
+    limiter.threshold.value = thresholds.limiterCeilingDb;
+    limiter.knee.value = 0;
+    limiter.ratio.value = LIMITER_RATIO;
+    limiter.attack.value = LIMITER_ATTACK_SEC;
+    limiter.release.value = LIMITER_RELEASE_SEC;
+
+    source.connect(highpass);
+    highpass.connect(harshCut);
+    harshCut.connect(compressor);
+    compressor.connect(limiter);
+    limiter.connect(offlineCtx.destination);
+
+    source.start(0);
+    const rendered = await offlineCtx.startRendering();
+    const limiterCeilingLinear = 10 ** (thresholds.limiterCeilingDb / 20);
+    clampBufferInPlace(rendered, limiterCeilingLinear);
+    return rendered;
+  } catch {
+    return stabilizePcmDeterministic(buffer, thresholds);
   }
-
-  const source = offlineCtx.createBufferSource();
-  source.buffer = audioBuffer;
-
-  const highpass = offlineCtx.createBiquadFilter();
-  highpass.type = 'highpass';
-  highpass.frequency.value = HIGHPASS_HZ;
-  highpass.Q.value = HIGHPASS_Q;
-
-  const harshCut = offlineCtx.createBiquadFilter();
-  harshCut.type = 'peaking';
-  harshCut.frequency.value = HARSH_PEAK_HZ;
-  harshCut.Q.value = HARSH_PEAK_Q;
-  harshCut.gain.value = thresholds.harshFreqCutDb;
-
-  const compressor = offlineCtx.createDynamicsCompressor();
-  compressor.threshold.value = computeCompressorThresholdDb(thresholds);
-  compressor.knee.value = COMPRESSOR_KNEE_DB;
-  compressor.ratio.value = COMPRESSOR_RATIO;
-  compressor.attack.value = COMPRESSOR_ATTACK_SEC;
-  compressor.release.value = COMPRESSOR_RELEASE_SEC;
-
-  const limiter = offlineCtx.createDynamicsCompressor();
-  limiter.threshold.value = thresholds.limiterCeilingDb;
-  limiter.knee.value = 0;
-  limiter.ratio.value = LIMITER_RATIO;
-  limiter.attack.value = LIMITER_ATTACK_SEC;
-  limiter.release.value = LIMITER_RELEASE_SEC;
-
-  source.connect(highpass);
-  highpass.connect(harshCut);
-  harshCut.connect(compressor);
-  compressor.connect(limiter);
-  limiter.connect(offlineCtx.destination);
-
-  source.start(0);
-  return offlineCtx.startRendering();
 }
 
 /**

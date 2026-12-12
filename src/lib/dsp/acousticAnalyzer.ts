@@ -11,8 +11,12 @@ import type {
  * Mathematical Assumptions & Signal Processing Constants:
  * 1. Amplitude to dBFS conversion:
  *    dBFS = 20 * log10(max(|amplitude|, 1e-6)), where 1.0 = 0 dBFS and floor = -120 dBFS.
- * 2. Mono downmix:
- *    Equal-gain channel average: mono[i] = (1 / C) * sum_{c=0}^{C-1} channel_c[i].
+ * 2. Sample sanitization & multi-channel handling:
+ *    - Incoming non-finite PCM samples (NaN, +/-Infinity) are sanitized to 0.
+ *    - Mono downmix for RMS & FFT: mono[i] = (1 / C) * sum_{c=0}^{C-1} channel_c[i].
+ *    - Per-channel peak for peakDb & WaveformBucket.rawPeak:
+ *      peakSignal[i] = max_{c=0}^{C-1} |channel_c[i]| so hard-panned or anti-phase stereo
+ *      tracks are never under-reported compared to per-channel limiting.
  * 3. Analysis windowing:
  *    Fixed 50 ms non-overlapping windows (WINDOW_DURATION_SEC = 0.05) for short-term RMS and Peak dBFS.
  * 4. Sudden spike detection (`audio_spike`):
@@ -119,7 +123,8 @@ function roundTo(value: number, decimals: number): number {
 }
 
 function amplitudeToDb(amplitude: number): number {
-  return 20 * Math.log10(Math.max(Math.abs(amplitude), MIN_AMPLITUDE));
+  const safeAmp = Number.isFinite(amplitude) ? Math.abs(amplitude) : 0;
+  return 20 * Math.log10(Math.max(safeAmp, MIN_AMPLITUDE));
 }
 
 function median(values: number[]): number {
@@ -138,25 +143,49 @@ function percentile(values: number[], p: number): number {
   return sorted[idx];
 }
 
-function downmixToMono(buffer: AudioBufferLike): Float32Array {
+function sanitizeSample(sample: number): number {
+  return Number.isFinite(sample) ? sample : 0;
+}
+
+function prepareAnalysisSignals(buffer: AudioBufferLike): {
+  mono: Float32Array;
+  peakSignal: Float32Array;
+} {
   const { length, numberOfChannels } = buffer;
+  const mono = new Float32Array(length);
+
   if (numberOfChannels <= 1) {
-    return buffer.getChannelData(0);
+    const src = buffer.getChannelData(0);
+    const copyLen = Math.min(length, src.length);
+    for (let i = 0; i < copyLen; i++) {
+      mono[i] = sanitizeSample(src[i]);
+    }
+    return { mono, peakSignal: mono };
   }
+
   const channels: Float32Array[] = [];
   for (let ch = 0; ch < numberOfChannels; ch++) {
     channels.push(buffer.getChannelData(ch));
   }
-  const mono = new Float32Array(length);
+
+  const channelPeak = new Float32Array(length);
   const invChannels = 1 / numberOfChannels;
+
   for (let i = 0; i < length; i++) {
     let sum = 0;
+    let maxAbs = 0;
     for (let ch = 0; ch < numberOfChannels; ch++) {
-      sum += channels[ch][i];
+      const chData = channels[ch];
+      const sample = i < chData.length ? sanitizeSample(chData[i]) : 0;
+      sum += sample;
+      const absSample = Math.abs(sample);
+      if (absSample > maxAbs) maxAbs = absSample;
     }
     mono[i] = sum * invChannels;
+    channelPeak[i] = maxAbs;
   }
-  return mono;
+
+  return { mono, peakSignal: channelPeak };
 }
 
 function fftInPlace(re: Float64Array, im: Float64Array): void {
@@ -239,6 +268,7 @@ function computeHarshBandRatio(
 
 function computeWindowMetrics(
   mono: Float32Array,
+  peakSignal: Float32Array,
   sampleRate: number
 ): { windows: WindowMetrics[]; peakDb: number; rmsDb: number } {
   const windowSize = Math.max(1, Math.round(sampleRate * WINDOW_DURATION_SEC));
@@ -258,8 +288,8 @@ function computeWindowMetrics(
 
     for (let i = start; i < end; i++) {
       const sample = mono[i];
-      const absSample = Math.abs(sample);
-      if (absSample > winPeak) winPeak = absSample;
+      const absPeak = Math.abs(peakSignal[i]);
+      if (absPeak > winPeak) winPeak = absPeak;
       winSumSq += sample * sample;
     }
 
@@ -438,22 +468,22 @@ function detectNoiseFloorEvents(
 }
 
 function buildWaveformBuckets(
-  mono: Float32Array,
+  peakSignal: Float32Array,
   sampleRate: number,
   events: SensoryEvent[],
   requestedBucketCount?: number
 ): WaveformBucket[] {
   const targetCount = requestedBucketCount ?? DEFAULT_BUCKET_COUNT;
-  const count = Math.max(1, Math.min(Math.floor(targetCount), mono.length));
+  const count = Math.max(1, Math.min(Math.floor(targetCount), peakSignal.length));
   const buckets: WaveformBucket[] = new Array(count);
 
   for (let b = 0; b < count; b++) {
-    const start = Math.floor((b * mono.length) / count);
-    const end = Math.max(start + 1, Math.floor(((b + 1) * mono.length) / count));
+    const start = Math.floor((b * peakSignal.length) / count);
+    const end = Math.max(start + 1, Math.floor(((b + 1) * peakSignal.length) / count));
     let peak = 0;
 
     for (let i = start; i < end; i++) {
-      const absSample = Math.abs(mono[i]);
+      const absSample = Math.abs(peakSignal[i]);
       if (absSample > peak) peak = absSample;
     }
 
@@ -486,7 +516,14 @@ export function analyzeAudioBuffer(
 ): AcousticAnalysisResult {
   const startTimeMs = performance.now();
 
-  if (buffer.length <= 0 || buffer.numberOfChannels <= 0 || buffer.sampleRate <= 0) {
+  if (
+    !Number.isFinite(buffer.length) ||
+    !Number.isFinite(buffer.numberOfChannels) ||
+    !Number.isFinite(buffer.sampleRate) ||
+    buffer.length <= 0 ||
+    buffer.numberOfChannels <= 0 ||
+    buffer.sampleRate <= 0
+  ) {
     return {
       durationSec: 0,
       peakDb: MIN_DBFS,
@@ -498,13 +535,18 @@ export function analyzeAudioBuffer(
     };
   }
 
-  const mono = downmixToMono(buffer);
-  const durationSec = roundTo(
-    buffer.duration > 0 ? buffer.duration : buffer.length / buffer.sampleRate,
-    3
-  );
+  const { mono, peakSignal } = prepareAnalysisSignals(buffer);
+  const rawDuration =
+    Number.isFinite(buffer.duration) && buffer.duration > 0
+      ? buffer.duration
+      : buffer.length / buffer.sampleRate;
+  const durationSec = roundTo(rawDuration, 3);
 
-  const { windows, peakDb, rmsDb } = computeWindowMetrics(mono, buffer.sampleRate);
+  const { windows, peakDb, rmsDb } = computeWindowMetrics(
+    mono,
+    peakSignal,
+    buffer.sampleRate
+  );
   const noiseFloorDb = percentile(
     windows.map((w) => w.rmsDb),
     NOISE_FLOOR_PERCENTILE
@@ -519,7 +561,7 @@ export function analyzeAudioBuffer(
   );
 
   const waveform = buildWaveformBuckets(
-    mono,
+    peakSignal,
     buffer.sampleRate,
     events,
     options?.bucketCount
