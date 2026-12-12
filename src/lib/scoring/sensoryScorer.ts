@@ -34,6 +34,8 @@ export interface BuildSensoryAuditReportInput {
   beforeAcoustic: AcousticAnalysisResult;
   afterAcoustic: AcousticAnalysisResult;
   visualEvents?: SensoryEvent[];
+  afterVisualEvents?: SensoryEvent[];
+  dimVisualContrastPct?: number;
   analysisTimeMs?: number;
 }
 
@@ -90,32 +92,98 @@ export function calculateSensoryStressScore(
   return Math.round(clamp(score, 0, 100));
 }
 
+const LUMINANCE_FLASH_THRESHOLD = 0.25;
+const LUMINANCE_FLASH_HIGH_THRESHOLD = 0.45;
+
+function sortEventsChronologically(events: SensoryEvent[]): SensoryEvent[] {
+  return [...events].sort((a, b) =>
+    a.startSec !== b.startSec ? a.startSec - b.startSec : a.type.localeCompare(b.type)
+  );
+}
+
+/**
+ * Deterministically models visual contrast dampening (`dimVisualContrastPct`) on visual events.
+ * Marginal `luminance_flash` deltas attenuated below 0.25 are resolved; structural `rapid_cuts`
+ * remain unchanged because dimming contrast does not remove scene cuts.
+ */
+export function attenuateVisualEvents(
+  visualEvents: SensoryEvent[],
+  dimVisualContrastPct?: number
+): SensoryEvent[] {
+  if (dimVisualContrastPct === undefined || !Number.isFinite(dimVisualContrastPct)) {
+    return visualEvents;
+  }
+
+  const contrastScale = clamp(dimVisualContrastPct, 0, 100) / 100;
+  const attenuated: SensoryEvent[] = [];
+
+  for (const event of visualEvents) {
+    if (event.type !== 'luminance_flash') {
+      attenuated.push(event);
+      continue;
+    }
+
+    const scaledDelta = roundTo(event.measuredValue * contrastScale, 3);
+    if (scaledDelta < LUMINANCE_FLASH_THRESHOLD) {
+      continue;
+    }
+
+    attenuated.push({
+      ...event,
+      measuredValue: scaledDelta,
+      severity: scaledDelta >= LUMINANCE_FLASH_HIGH_THRESHOLD ? 'high' : 'medium',
+      description: `Abrupt luminance flash (${Math.round(scaledDelta * 100)}% relative brightness shift after contrast dampening)`,
+    });
+  }
+
+  return attenuated;
+}
+
 /**
  * Combines Before and After waveform buckets into a single dual-waveform timeline.
- * `rawPeak` and `hasTrigger` reflect the original audio; `stabilizedPeak` reflects
- * the measured peak of the stabilized audio at the aligned bucket index.
+ * `rawPeak` and `hasTrigger` reflect the original audio (plus any overlapping visual events);
+ * `stabilizedPeak` reflects the measured peak of the stabilized audio at the aligned bucket index.
  */
 export function mergeWaveformBuckets(
   before: WaveformBucket[],
-  after: WaveformBucket[]
+  after: WaveformBucket[],
+  visualEvents: SensoryEvent[] = [],
+  durationSec?: number
 ): WaveformBucket[] {
   if (before.length === 0) return [];
-  if (after.length === 0) {
+  const hasVisual = visualEvents.length > 0;
+  if (after.length === 0 && !hasVisual) {
     return before.map((bucket) => ({ ...bucket }));
   }
 
   return before.map((bucket, idx) => {
     const mappedIdx =
-      before.length === after.length
+      after.length === 0
         ? idx
-        : Math.min(after.length - 1, Math.floor((idx * after.length) / before.length));
-    const afterBucket = after[mappedIdx];
+        : before.length === after.length
+          ? idx
+          : Math.min(after.length - 1, Math.floor((idx * after.length) / before.length));
+    const stabilizedPeak = after.length === 0 ? bucket.stabilizedPeak : after[mappedIdx].rawPeak;
+
+    let hasVisualTrigger = false;
+    if (hasVisual) {
+      const bucketStart = bucket.timeSec;
+      const bucketEnd =
+        idx + 1 < before.length
+          ? before[idx + 1].timeSec
+          : Math.max(bucketStart + 0.05, durationSec ?? bucketStart + 0.05);
+      hasVisualTrigger = visualEvents.some((evt) =>
+        evt.endSec > evt.startSec
+          ? bucketEnd > evt.startSec && bucketStart < evt.endSec
+          : evt.startSec >= bucketStart && evt.startSec <= bucketEnd
+      );
+    }
 
     return {
       timeSec: bucket.timeSec,
       rawPeak: bucket.rawPeak,
-      stabilizedPeak: afterBucket.rawPeak,
-      hasTrigger: bucket.hasTrigger,
+      stabilizedPeak,
+      hasTrigger: bucket.hasTrigger || hasVisualTrigger,
     };
   });
 }
@@ -127,12 +195,17 @@ export function buildSensoryAuditReport({
   beforeAcoustic,
   afterAcoustic,
   visualEvents = [],
+  afterVisualEvents,
+  dimVisualContrastPct,
   analysisTimeMs,
 }: BuildSensoryAuditReportInput): SensoryAuditReport {
-  const beforeEvents = [...beforeAcoustic.events, ...visualEvents].sort((a, b) =>
-    a.startSec !== b.startSec ? a.startSec - b.startSec : a.type.localeCompare(b.type)
-  );
-  const afterEvents = [...afterAcoustic.events, ...visualEvents];
+  const beforeEvents = sortEventsChronologically([...beforeAcoustic.events, ...visualEvents]);
+  const resolvedAfterVisualEvents =
+    afterVisualEvents ?? attenuateVisualEvents(visualEvents, dimVisualContrastPct);
+  const afterEvents = sortEventsChronologically([
+    ...afterAcoustic.events,
+    ...resolvedAfterVisualEvents,
+  ]);
 
   const beforeScore = calculateSensoryStressScore(beforeEvents, {
     peakDb: beforeAcoustic.peakDb,
@@ -146,16 +219,28 @@ export function buildSensoryAuditReport({
   const peakReductionDb = roundTo(beforeAcoustic.peakDb - afterAcoustic.peakDb, 2);
   const totalTimeMs =
     analysisTimeMs ?? beforeAcoustic.analysisTimeMs + afterAcoustic.analysisTimeMs;
+  const durationSec =
+    beforeAcoustic.durationSec > 0
+      ? beforeAcoustic.durationSec
+      : roundTo(
+          visualEvents.reduce((maxEnd, evt) => Math.max(maxEnd, evt.endSec), 0),
+          3
+        );
 
   return {
-    durationSec: beforeAcoustic.durationSec,
+    durationSec,
     beforeScore,
     afterScore,
     peakReductionDb,
     triggerCountBefore: beforeEvents.length,
     triggerCountAfter: afterEvents.length,
     events: beforeEvents,
-    waveform: mergeWaveformBuckets(beforeAcoustic.waveform, afterAcoustic.waveform),
+    waveform: mergeWaveformBuckets(
+      beforeAcoustic.waveform,
+      afterAcoustic.waveform,
+      visualEvents,
+      durationSec
+    ),
     analysisTimeMs: roundTo(Math.max(0, totalTimeMs), 2),
   };
 }
