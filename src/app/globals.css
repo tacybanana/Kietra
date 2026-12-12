@@ -1,26 +1,93 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  /* Low-Arousal Warm Paper Surfaces (No Pure #FFF Glare) */
+  --bg-canvas: #f6f5f1;
+  --bg-surface: #fcfbf9;
+  --bg-subtle: #eceae2;
+  --border-crisp: #d6d3c8;
+  --border-strong: #a8a29e;
+
+  /* High-Legibility Muted Ink */
+  --text-primary: #1c1917;
+  --text-secondary: #44403c;
+  --text-muted: #78716c;
+
+  /* Functional Acoustic & Visual Signal Tokens */
+  --signal-calm: #0f766e;
+  --signal-calm-soft: #ccfbf1;
+  --signal-trigger: #c2410c;
+  --signal-trigger-soft: #ffedd5;
+  --signal-critical: #b91c1c;
+  --signal-wave-raw: #94a3b8;
+
+  /* Accessible Focus */
+  --focus-ring: #0f766e;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+.dark {
+  /* Low-Arousal Matte Charcoal (No Pure #000 Harshness) */
+  --bg-canvas: #14171a;
+  --bg-surface: #1c2024;
+  --bg-subtle: #252a30;
+  --border-crisp: #323942;
+  --border-strong: #4b5563;
+
+  --text-primary: #eceae4;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  --signal-calm: #2dd4bf;
+  --signal-calm-soft: rgba(45, 212, 191, 0.14);
+  --signal-trigger: #fb923c;
+  --signal-trigger-soft: rgba(251, 146, 60, 0.16);
+  --signal-critical: #f87171;
+  --signal-wave-raw: #64748b;
+
+  --focus-ring: #2dd4bf;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  box-sizing: border-box;
 }
 
+html,
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Telemetry & Acoustic Metrics */
+.font-telemetry {
+  font-family: var(--font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Calm Studio Panel */
+.kietra-panel {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-crisp);
+  border-radius: 10px;
+}
+
+/* Strict Keyboard Focus */
+:focus-visible {
+  outline: 2.5px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Respect Reduced Motion Strictly */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
