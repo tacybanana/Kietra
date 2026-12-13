@@ -1,7 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, Layers } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
+import { ArchitectureView } from '@/components/architecture/ArchitectureView';
+import { BenchmarkView } from '@/components/benchmark/BenchmarkView';
 import { TopNav, type WorkspaceTab } from '@/components/layout/TopNav';
 import { InputProfilePanel } from '@/components/workspace/InputProfilePanel';
 import { MediaPlayerStage } from '@/components/workspace/MediaPlayerStage';
@@ -623,6 +625,17 @@ export default function Home() {
     setSeekRequestSec(timeSec);
   }, []);
 
+  const handleLoadBenchmarkPreset = useCallback(
+    (presetId: SamplePreset['id']) => {
+      const preset = SAMPLE_PRESETS.find((item) => item.id === presetId);
+      setActiveTab('workspace');
+      if (preset) {
+        void loadPreset(preset, profileRef.current);
+      }
+    },
+    [loadPreset]
+  );
+
   const handleSeekHandled = useCallback(() => {
     setSeekRequestSec(null);
   }, []);
@@ -826,77 +839,14 @@ export default function Home() {
       )}
 
       {activeTab === 'benchmark' && (
-        <main className="flex-1 p-4 max-w-5xl w-full mx-auto">
-          <section
-            aria-label="Benchmark view placeholder"
-            className="kietra-panel p-6 flex flex-col gap-3"
-          >
-            <div className="flex items-center gap-2 border-b border-[var(--border-crisp)] pb-3">
-              <BarChart3
-                className="h-4 w-4 text-[var(--signal-calm)]"
-                aria-hidden="true"
-              />
-              <h1 className="text-sm font-bold text-[var(--text-primary)]">
-                Benchmark (6 Media)
-              </h1>
-            </div>
-            <p className="text-xs leading-[1.6] text-[var(--text-secondary)]">
-              The 6-media deterministic benchmark suite (including measured peak
-              dB reductions, trigger resolution counts, latency in ms, and 1
-              honest out-of-scope low-volume misophonia case) will be wired in
-              the Benchmark &amp; Architecture view (Slot 7).
-            </p>
-            <div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('workspace')}
-                className="rounded-md border border-[var(--signal-calm)] bg-[var(--signal-calm-soft)] px-3 py-1.5 text-xs font-bold text-[var(--signal-calm)] cursor-pointer"
-              >
-                Return to Audit Workspace
-              </button>
-            </div>
-          </section>
-        </main>
+        <BenchmarkView
+          onLoadPreset={handleLoadBenchmarkPreset}
+          activePresetId={selectedPresetId}
+        />
       )}
 
       {activeTab === 'architecture' && (
-        <main className="flex-1 p-4 max-w-5xl w-full mx-auto">
-          <section
-            aria-label="Architecture view placeholder"
-            className="kietra-panel p-6 flex flex-col gap-3"
-          >
-            <div className="flex items-center gap-2 border-b border-[var(--border-crisp)] pb-3">
-              <Layers
-                className="h-4 w-4 text-[var(--signal-calm)]"
-                aria-hidden="true"
-              />
-              <h1 className="text-sm font-bold text-[var(--text-primary)]">
-                Deterministic DSP &amp; AI Companion Architecture
-              </h1>
-            </div>
-            <p className="text-xs leading-[1.6] text-[var(--text-secondary)]">
-              Kietra measures acoustic spikes, 2-6 kHz harshness, noise floor,
-              luminance flashes, and scene-cut density 100% deterministically in
-              the browser using Web Audio API and HTML5 Canvas, then re-audits the{' '}
-              <span className="font-telemetry">OfflineAudioContext</span>{' '}
-              stabilized output to verify real Before vs After scores. Gemini is
-              used strictly in{' '}
-              <span className="font-telemetry">POST /api/sensory-brief</span> to
-              produce a Zod-validated literal transcript for Auditory Processing
-              Disorder. Full architecture diagrams and honest scope notes arrive
-              in Slot 7.
-            </p>
-            <div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('workspace')}
-                className="rounded-md border border-[var(--signal-calm)] bg-[var(--signal-calm-soft)] px-3 py-1.5 text-xs font-bold text-[var(--signal-calm)] cursor-pointer"
-              >
-                Return to Audit Workspace
-              </button>
-            </div>
-          </section>
-        </main>
+        <ArchitectureView onOpenWorkspace={() => setActiveTab('workspace')} />
       )}
     </div>
   );
