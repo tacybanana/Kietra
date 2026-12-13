@@ -100,6 +100,32 @@ function readThemeColors(): ThemeColors {
   };
 }
 
+function readCanvasFonts(canvas: HTMLCanvasElement): {
+  sans: string;
+  mono: string;
+} {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      sans: '"Atkinson Hyperlegible", system-ui, sans-serif',
+      mono: '"JetBrains Mono", ui-monospace, monospace',
+    };
+  }
+  const rootStyles = getComputedStyle(document.documentElement);
+  const canvasFont = getComputedStyle(canvas).fontFamily.trim();
+  const sansVar = rootStyles.getPropertyValue('--font-sans').trim();
+  const monoVar = rootStyles.getPropertyValue('--font-mono').trim();
+
+  return {
+    sans:
+      (sansVar && !sansVar.includes('var(') ? sansVar : canvasFont) ||
+      '"Atkinson Hyperlegible", system-ui, sans-serif',
+    mono:
+      monoVar && !monoVar.includes('var(')
+        ? `${monoVar}, ui-monospace, monospace`
+        : '"JetBrains Mono", ui-monospace, monospace',
+  };
+}
+
 function formatTime(sec: number): string {
   const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
   const mins = Math.floor(safe / 60);
@@ -177,6 +203,7 @@ export function SensoryTimeline({
     if (!ctx) return;
 
     const colors = readThemeColors();
+    const fonts = readCanvasFonts(canvas);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const targetW = Math.round(size.width * dpr);
     const targetH = Math.round(size.height * dpr);
@@ -224,7 +251,7 @@ export function SensoryTimeline({
 
     if (waveform.length === 0 || effectiveDuration <= 0) {
       ctx.fillStyle = colors.textMuted;
-      ctx.font = '12px var(--font-sans, sans-serif)';
+      ctx.font = `12px ${fonts.sans}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(
@@ -332,7 +359,7 @@ export function SensoryTimeline({
     // Pass 4: Time ruler ticks in bottom gutter
     const tickCount = Math.min(6, Math.max(2, Math.floor(plotWidth / 95)));
     ctx.fillStyle = colors.textMuted;
-    ctx.font = '10px var(--font-mono, monospace)';
+    ctx.font = `10px ${fonts.mono}`;
     ctx.textBaseline = 'top';
 
     for (let t = 0; t <= tickCount; t++) {

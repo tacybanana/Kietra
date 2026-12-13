@@ -160,11 +160,18 @@ export default function Home() {
   const stabilizedWavUrlRef = useRef<string | null>(null);
   const uploadedObjectUrlRef = useRef<string | null>(null);
   const cachedMediaRef = useRef<CachedMediaContext | null>(null);
+  const profileRef = useRef<ProfileThresholds>(profile);
+  const isMediaLoadingRef = useRef(false);
+  const pendingReauditRef = useRef(false);
   const auditRunIdRef = useRef(0);
   const briefAbortRef = useRef<AbortController | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const reauditTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentTimeRef = useRef(0);
+
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
 
   const getAudioContext = useCallback((): AudioContext => {
     if (!audioContextRef.current) {
@@ -356,6 +363,9 @@ export default function Home() {
         );
       } catch (err) {
         if (runId !== auditRunIdRef.current) return;
+        setReport(null);
+        replaceStabilizedWavUrl(null);
+        setLiteralCompanion(null);
         setIsAnalyzing(false);
         setAnalysisProgressPct(undefined);
         setError(
@@ -376,6 +386,9 @@ export default function Home() {
       }
 
       const runId = ++auditRunIdRef.current;
+      isMediaLoadingRef.current = true;
+      pendingReauditRef.current = false;
+      cachedMediaRef.current = null;
       fetchAbortRef.current?.abort();
       briefAbortRef.current?.abort();
 
@@ -391,6 +404,8 @@ export default function Home() {
       setAnalysisProgressPct(15);
       setError(null);
       setBriefError(null);
+      setReport(null);
+      replaceStabilizedWavUrl(null);
       setLiteralCompanion(null);
       setHasTranscript(preset.transcriptSegments.length > 0);
       setMediaSource({
@@ -425,11 +440,21 @@ export default function Home() {
           syntheticFrames,
           transcriptSegments: preset.transcriptSegments,
         };
+        isMediaLoadingRef.current = false;
+        const targetProfile = pendingReauditRef.current
+          ? profileRef.current
+          : activeProfile;
+        pendingReauditRef.current = false;
         cachedMediaRef.current = cached;
 
-        await runAuditOnCachedMedia(cached, activeProfile, runId);
+        await runAuditOnCachedMedia(cached, targetProfile, runId);
       } catch (err) {
         if (controller.signal.aborted || runId !== auditRunIdRef.current) return;
+        isMediaLoadingRef.current = false;
+        pendingReauditRef.current = false;
+        setReport(null);
+        replaceStabilizedWavUrl(null);
+        setLiteralCompanion(null);
         setIsAnalyzing(false);
         setAnalysisProgressPct(undefined);
         setError(
@@ -437,7 +462,12 @@ export default function Home() {
         );
       }
     },
-    [getAudioContext, replaceUploadedObjectUrl, runAuditOnCachedMedia]
+    [
+      getAudioContext,
+      replaceStabilizedWavUrl,
+      replaceUploadedObjectUrl,
+      runAuditOnCachedMedia,
+    ]
   );
 
   const handleFileSelect = useCallback(
@@ -448,6 +478,9 @@ export default function Home() {
       }
 
       const runId = ++auditRunIdRef.current;
+      isMediaLoadingRef.current = true;
+      pendingReauditRef.current = false;
+      cachedMediaRef.current = null;
       fetchAbortRef.current?.abort();
       briefAbortRef.current?.abort();
 
@@ -464,6 +497,8 @@ export default function Home() {
       setAnalysisProgressPct(10);
       setError(null);
       setBriefError(null);
+      setReport(null);
+      replaceStabilizedWavUrl(null);
       setLiteralCompanion(null);
       setHasTranscript(false);
       setMediaSource({
@@ -501,11 +536,18 @@ export default function Home() {
           syntheticFrames: null,
           transcriptSegments: [],
         };
+        isMediaLoadingRef.current = false;
+        pendingReauditRef.current = false;
         cachedMediaRef.current = cached;
 
-        await runAuditOnCachedMedia(cached, profile, runId);
+        await runAuditOnCachedMedia(cached, profileRef.current, runId);
       } catch (err) {
         if (runId !== auditRunIdRef.current) return;
+        isMediaLoadingRef.current = false;
+        pendingReauditRef.current = false;
+        setReport(null);
+        replaceStabilizedWavUrl(null);
+        setLiteralCompanion(null);
         setIsAnalyzing(false);
         setAnalysisProgressPct(undefined);
         setError(
@@ -513,20 +555,38 @@ export default function Home() {
         );
       }
     },
-    [getAudioContext, profile, replaceUploadedObjectUrl, runAuditOnCachedMedia]
+    [
+      getAudioContext,
+      replaceStabilizedWavUrl,
+      replaceUploadedObjectUrl,
+      runAuditOnCachedMedia,
+    ]
   );
 
   const scheduleReAudit = useCallback(
-    (nextProfile: ProfileThresholds) => {
+    () => {
+      if (isMediaLoadingRef.current) {
+        pendingReauditRef.current = true;
+        if (reauditTimerRef.current) {
+          clearTimeout(reauditTimerRef.current);
+          reauditTimerRef.current = null;
+        }
+        return;
+      }
+
       if (reauditTimerRef.current) {
         clearTimeout(reauditTimerRef.current);
       }
       reauditTimerRef.current = setTimeout(() => {
         reauditTimerRef.current = null;
+        if (isMediaLoadingRef.current) {
+          pendingReauditRef.current = true;
+          return;
+        }
         const cached = cachedMediaRef.current;
         if (!cached) return;
         const runId = ++auditRunIdRef.current;
-        void runAuditOnCachedMedia(cached, nextProfile, runId);
+        void runAuditOnCachedMedia(cached, profileRef.current, runId);
       }, 180);
     },
     [runAuditOnCachedMedia]
@@ -535,20 +595,26 @@ export default function Home() {
   const handleProfilePresetChange = useCallback(
     (presetName: ProfileThresholds['presetName']) => {
       if (presetName === 'custom') {
-        setProfile((prev) => ({ ...prev, presetName: 'custom' }));
+        setProfile((prev) => {
+          const next = { ...prev, presetName: 'custom' as const };
+          profileRef.current = next;
+          return next;
+        });
         return;
       }
       const nextProfile = SENSORY_PROFILES[presetName];
+      profileRef.current = nextProfile;
       setProfile(nextProfile);
-      scheduleReAudit(nextProfile);
+      scheduleReAudit();
     },
     [scheduleReAudit]
   );
 
   const handleThresholdsChange = useCallback(
     (nextThresholds: ProfileThresholds) => {
+      profileRef.current = nextThresholds;
       setProfile(nextThresholds);
-      scheduleReAudit(nextThresholds);
+      scheduleReAudit();
     },
     [scheduleReAudit]
   );
@@ -601,7 +667,7 @@ export default function Home() {
   useEffect(() => {
     const firstPreset = SAMPLE_PRESETS[0];
     const timer = setTimeout(() => {
-      void loadPreset(firstPreset, SENSORY_PROFILES.autism_spd);
+      void loadPreset(firstPreset, profileRef.current);
     }, 0);
 
     return () => {
@@ -617,12 +683,15 @@ export default function Home() {
       }
       if (audioContextRef.current) {
         void audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
       }
     };
   }, [loadPreset]);
 
   // Global keyboard shortcuts: `[` / `]` jump to previous / next SensoryEvent.
   useEffect(() => {
+    if (activeTab !== 'workspace' || !report?.events.length) return;
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key !== '[' && event.key !== ']') return;
@@ -640,7 +709,7 @@ export default function Home() {
         }
       }
 
-      const events = report?.events ?? [];
+      const events = report.events;
       if (events.length === 0) return;
 
       event.preventDefault();
@@ -668,7 +737,7 @@ export default function Home() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSeek, report?.events]);
+  }, [activeTab, handleSeek, report?.events]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">

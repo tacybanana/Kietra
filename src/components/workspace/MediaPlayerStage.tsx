@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -83,12 +84,27 @@ export function MediaPlayerStage({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const companionAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [mediaDurationSec, setMediaDurationSec] = useState(0);
+  const [playingForUrl, setPlayingForUrl] = useState<{
+    url: string | null;
+    playing: boolean;
+  }>({ url: mediaUrl, playing: false });
+  const [durationForUrl, setDurationForUrl] = useState<{
+    url: string | null;
+    duration: number;
+  }>({ url: mediaUrl, duration: 0 });
 
-  // Track last known position & play state so A/B audio src switches preserve them seamlessly.
+  const isPlaying = playingForUrl.url === mediaUrl && playingForUrl.playing;
+  const mediaDurationSec =
+    durationForUrl.url === mediaUrl ? durationForUrl.duration : 0;
+
+  // Track last known position & play state so A/B and re-audit src switches preserve them seamlessly.
   const lastTimeRef = useRef(0);
   const isPlayingRef = useRef(false);
+  const prevSourceRef = useRef<{
+    mediaUrl: string | null;
+    mediaKind: 'audio' | 'video' | null;
+    stabilizedAudioUrl: string | null;
+  }>({ mediaUrl, mediaKind, stabilizedAudioUrl });
   const pendingRestoreRef = useRef<{ timeSec: number; shouldPlay: boolean } | null>(
     null
   );
@@ -125,12 +141,33 @@ export function MediaPlayerStage({
     return null;
   }, [mediaKind]);
 
-  // Reset playback state when the underlying media source URL changes.
-  useEffect(() => {
-    lastTimeRef.current = 0;
-    isPlayingRef.current = false;
-    pendingRestoreRef.current = null;
-  }, [mediaUrl, mediaKind]);
+  // Reset playback refs on media change and preserve position/play-state across stabilizedUrl updates.
+  useLayoutEffect(() => {
+    const prev = prevSourceRef.current;
+    const mediaChanged =
+      prev.mediaUrl !== mediaUrl || prev.mediaKind !== mediaKind;
+    const stabilizedChanged = prev.stabilizedAudioUrl !== stabilizedAudioUrl;
+    prevSourceRef.current = { mediaUrl, mediaKind, stabilizedAudioUrl };
+
+    if (mediaChanged) {
+      lastTimeRef.current = 0;
+      isPlayingRef.current = false;
+      pendingRestoreRef.current = null;
+      return;
+    }
+
+    if (
+      stabilizedChanged &&
+      stabilizedAudioUrl &&
+      mediaKind === 'audio' &&
+      effectiveMode === 'stabilized'
+    ) {
+      pendingRestoreRef.current = {
+        timeSec: lastTimeRef.current,
+        shouldPlay: isPlayingRef.current,
+      };
+    }
+  }, [effectiveMode, mediaKind, mediaUrl, stabilizedAudioUrl]);
 
   // Sync mute & companion stabilized WAV playback when mediaKind === 'video'.
   useEffect(() => {
@@ -216,7 +253,9 @@ export function MediaPlayerStage({
 
   const handleModeSwitch = useCallback(
     (nextMode: 'original' | 'stabilized') => {
-      if (nextMode === 'stabilized' && !stabilizedAudioUrl) return;
+      if (nextMode === 'stabilized' && (isAnalyzing || !stabilizedAudioUrl)) {
+        return;
+      }
       if (nextMode === effectiveMode) return;
 
       if (mediaKind === 'audio' && audioRef.current) {
@@ -227,12 +266,19 @@ export function MediaPlayerStage({
       }
       onPlaybackModeChange(nextMode);
     },
-    [effectiveMode, mediaKind, onPlaybackModeChange, stabilizedAudioUrl]
+    [
+      effectiveMode,
+      isAnalyzing,
+      mediaKind,
+      onPlaybackModeChange,
+      stabilizedAudioUrl,
+    ]
   );
 
   // Global keyboard shortcuts: Space (Play/Pause) & T (Toggle Original/Stabilized).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       if (target instanceof HTMLElement) {
@@ -255,7 +301,7 @@ export function MediaPlayerStage({
         event.preventDefault();
         togglePlayPause();
       } else if (event.key === 't' || event.key === 'T') {
-        if (!stabilizedAudioUrl) return;
+        if (isAnalyzing || !stabilizedAudioUrl) return;
         event.preventDefault();
         handleModeSwitch(effectiveMode === 'original' ? 'stabilized' : 'original');
       }
@@ -266,6 +312,7 @@ export function MediaPlayerStage({
   }, [
     effectiveMode,
     handleModeSwitch,
+    isAnalyzing,
     mediaUrl,
     stabilizedAudioUrl,
     togglePlayPause,
@@ -275,7 +322,7 @@ export function MediaPlayerStage({
     const audio = audioRef.current;
     if (!audio) return;
     if (Number.isFinite(audio.duration) && audio.duration > 0) {
-      setMediaDurationSec(audio.duration);
+      setDurationForUrl({ url: mediaUrl, duration: audio.duration });
     }
 
     const restore = pendingRestoreRef.current;
@@ -292,7 +339,7 @@ export function MediaPlayerStage({
         audio.play().catch(() => {});
       }
     }
-  }, [onTimeUpdate]);
+  }, [mediaUrl, onTimeUpdate]);
 
   const handleScrub = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
@@ -379,13 +426,16 @@ export function MediaPlayerStage({
         </div>
       </div>
 
+      {/* Screen-reader pre-warning announcement (updates only when active event ID changes) */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {upcomingWarning
+          ? `Pre-Warning: ${getTriggerLabel(upcomingWarning.event.type)} approaching at ${formatTime(upcomingWarning.event.startSec)}`
+          : ''}
+      </div>
+
       {/* Upcoming Sensory Pre-Warning Banner (within 2s before event) */}
       {upcomingWarning && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="rounded-lg border border-[var(--signal-trigger)] bg-[var(--signal-trigger-soft)] px-3 py-2 flex items-center justify-between gap-2 text-xs text-[var(--signal-trigger)]"
-        >
+        <div className="rounded-lg border border-[var(--signal-trigger)] bg-[var(--signal-trigger-soft)] px-3 py-2 flex items-center justify-between gap-2 text-xs text-[var(--signal-trigger)]">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
@@ -425,7 +475,9 @@ export function MediaPlayerStage({
               style={videoFilterStyle}
               onLoadedMetadata={(event) => {
                 const dur = event.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) setMediaDurationSec(dur);
+                if (Number.isFinite(dur) && dur > 0) {
+                  setDurationForUrl({ url: mediaUrl, duration: dur });
+                }
               }}
               onTimeUpdate={(event) => {
                 const t = event.currentTarget.currentTime;
@@ -441,7 +493,7 @@ export function MediaPlayerStage({
               }}
               onPlay={() => {
                 isPlayingRef.current = true;
-                setIsPlaying(true);
+                setPlayingForUrl({ url: mediaUrl, playing: true });
                 if (
                   effectiveMode === 'stabilized' &&
                   companionAudioRef.current &&
@@ -454,12 +506,12 @@ export function MediaPlayerStage({
               }}
               onPause={() => {
                 isPlayingRef.current = false;
-                setIsPlaying(false);
+                setPlayingForUrl({ url: mediaUrl, playing: false });
                 companionAudioRef.current?.pause();
               }}
               onEnded={() => {
                 isPlayingRef.current = false;
-                setIsPlaying(false);
+                setPlayingForUrl({ url: mediaUrl, playing: false });
                 companionAudioRef.current?.pause();
               }}
               onSeeked={(event) => {
@@ -475,6 +527,14 @@ export function MediaPlayerStage({
                 ref={companionAudioRef}
                 src={stabilizedAudioUrl}
                 preload="auto"
+                onLoadedMetadata={(event) => {
+                  const video = videoRef.current;
+                  if (!video || effectiveMode !== 'stabilized') return;
+                  event.currentTarget.currentTime = video.currentTime;
+                  if (!video.paused) {
+                    event.currentTarget.play().catch(() => {});
+                  }
+                }}
                 className="hidden"
               />
             )}
@@ -498,21 +558,22 @@ export function MediaPlayerStage({
               preload="auto"
               onLoadedMetadata={handleAudioLoadedMetadata}
               onTimeUpdate={(event) => {
+                if (pendingRestoreRef.current) return;
                 const t = event.currentTarget.currentTime;
                 lastTimeRef.current = t;
                 onTimeUpdate(t);
               }}
               onPlay={() => {
                 isPlayingRef.current = true;
-                setIsPlaying(true);
+                setPlayingForUrl({ url: mediaUrl, playing: true });
               }}
               onPause={() => {
                 isPlayingRef.current = false;
-                setIsPlaying(false);
+                setPlayingForUrl({ url: mediaUrl, playing: false });
               }}
               onEnded={() => {
                 isPlayingRef.current = false;
-                setIsPlaying(false);
+                setPlayingForUrl({ url: mediaUrl, playing: false });
               }}
               className="hidden"
             />
