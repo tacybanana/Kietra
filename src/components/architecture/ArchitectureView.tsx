@@ -248,8 +248,8 @@ export function ArchitectureView({ onOpenWorkspace }: ArchitectureViewProps) {
               </div>
               <p className="text-xs leading-[1.55] text-[var(--text-secondary)]">
                 When <span className="font-telemetry">GEMINI_API_KEY</span> is absent or
-                the <span className="font-telemetry">gemini-2.5-flash</span> request
-                fails, the route returns{' '}
+                the configured <span className="font-telemetry">GEMINI_MODEL</span>{' '}
+                (with Gemini Flash fallback chain) fails, the route returns{' '}
                 <span className="font-telemetry">buildDeterministicLiteralFallback</span>{' '}
                 (filler stripping + measured event summary) without interrupting the
                 workspace. The LLM never computes dB, frequency ratios, or stress scores.
