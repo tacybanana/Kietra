@@ -2,7 +2,6 @@
 
 import { useCallback, useSyncExternalStore } from 'react';
 import {
-  AudioLines,
   BarChart3,
   Layers,
   Moon,
@@ -82,10 +81,25 @@ export function TopNav({
   return (
     <header className="min-h-[52px] shrink-0 border-b border-[var(--border-crisp)] bg-[var(--bg-surface)] px-4 py-1.5 flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-2.5">
-        <AudioLines
-          className="h-4 w-4 text-[var(--signal-calm)] shrink-0"
+        {/* Master artwork: brand/logo/kietra-symbol-color.svg */}
+        <svg
+          viewBox="0 0 256 256"
           aria-hidden="true"
-        />
+          className="h-6 w-6 shrink-0 text-[var(--text-primary)]"
+        >
+          <g transform="translate(-8 0)">
+            <circle cx="128" cy="128" r="80" fill="none" stroke="currentColor" strokeWidth="14" />
+            <path
+              d="M62 128L76 128L96.78 92L116.07 164L130.54 110L148.54 128L240 128"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="12"
+              strokeLinecap="round"
+              strokeLinejoin="miter"
+              strokeMiterlimit="8"
+            />
+          </g>
+        </svg>
         <span className="font-bold tracking-tight text-[15px] text-[var(--text-primary)]">
           Kietra
         </span>
