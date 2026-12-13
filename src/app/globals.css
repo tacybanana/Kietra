@@ -8,10 +8,10 @@
   --border-crisp: #d6d3c8;
   --border-strong: #a8a29e;
 
-  /* High-Legibility Muted Ink */
+  /* High-Legibility Muted Ink (WCAG AA >= 4.5:1 on #f6f5f1 & #eceae2) */
   --text-primary: #1c1917;
   --text-secondary: #44403c;
-  --text-muted: #78716c;
+  --text-muted: #6b645f;
 
   /* Functional Acoustic & Visual Signal Tokens */
   --signal-calm: #0f766e;
