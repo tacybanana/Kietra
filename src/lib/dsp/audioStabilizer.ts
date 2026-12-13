@@ -10,16 +10,16 @@ import { buildSensoryAuditReport } from '../scoring/sensoryScorer';
 /**
  * Deterministic Audio Sensory Stabilizer (Zero LLM)
  *
- * DSP Signal Chain (Browser OfflineAudioContext with Post-Render Clamp & Pure-TS Fallback):
+ * DSP Signal Chain (Browser OfflineAudioContext Biquad EQ + Linked Dynamics/Limiter & Pure-TS Fallback):
  * 1. High-pass Biquad Filter: f0 = 80 Hz, Q = 0.707 (removes low-frequency rumble/DC offset).
  * 2. Peaking Biquad Filter:   f0 = 3500 Hz, Q = 1.2, gain = thresholds.harshFreqCutDb
  *    (attenuates piercing 2-6 kHz vocal sibilance & mic harshness).
  * 3. Dynamics Compressor:     threshold = clamp(thresholds.limiterCeilingDb - 17, -24, -16) dBFS,
- *    knee = 6 dB, ratio = 8:1, attack = 3 ms, release = 150 ms (5 ms lookahead in Pure-TS fallback)
- *    (tames sudden spikes without distorting calm <= -24 dBFS baseline audio).
+ *    knee = 6 dB, ratio = 8:1, attack = 3 ms, release = 150 ms, 5 ms lookahead
+ *    (tames sudden spikes with zero auto-makeup gain so calm <= -24 dBFS audio is never boosted).
  * 4. Peak Limiter:            threshold = thresholds.limiterCeilingDb,
- *    knee = 0 dB, ratio = 20:1, attack = 1 ms, release = 50 ms + deterministic per-channel ceiling clamp
- *    (guarantees output peaks never exceed thresholds.limiterCeilingDb even with Web Audio auto-makeup gain).
+ *    knee = 0 dB, ratio = 20:1, attack = 1 ms, release = 50 ms, 2 ms lookahead + hard ceiling clamp
+ *    (guarantees output peaks never exceed thresholds.limiterCeilingDb).
  */
 
 export interface StabilizeAndVerifyResult {
@@ -275,6 +275,33 @@ function clampBufferInPlace(buffer: AudioBufferLike, ceilingLinear: number): voi
   }
 }
 
+function applyDynamicsAndLimiterChain(
+  channels: Float32Array[],
+  length: number,
+  sampleRate: number,
+  thresholds: ProfileThresholds
+): void {
+  applyLinkedDynamicsStage(channels, length, sampleRate, {
+    thresholdDb: computeCompressorThresholdDb(thresholds),
+    ratio: COMPRESSOR_RATIO,
+    kneeDb: COMPRESSOR_KNEE_DB,
+    attackSec: COMPRESSOR_ATTACK_SEC,
+    releaseSec: COMPRESSOR_RELEASE_SEC,
+    lookaheadSec: COMPRESSOR_LOOKAHEAD_SEC,
+  });
+
+  const limiterCeilingLinear = 10 ** (thresholds.limiterCeilingDb / 20);
+  applyLinkedDynamicsStage(channels, length, sampleRate, {
+    thresholdDb: thresholds.limiterCeilingDb,
+    ratio: LIMITER_RATIO,
+    kneeDb: 0,
+    attackSec: LIMITER_ATTACK_SEC,
+    releaseSec: LIMITER_RELEASE_SEC,
+    lookaheadSec: LIMITER_LOOKAHEAD_SEC,
+    hardCeilingLinear: limiterCeilingLinear,
+  });
+}
+
 /**
  * Pure-TypeScript deterministic implementation of the Kietra DSP stabilization chain.
  * Used in headless/Node verification and as an automatic fallback when Web Audio
@@ -311,33 +338,15 @@ export function stabilizePcmDeterministic(
     applyBiquadInPlace(channels[ch], peakingCoeff);
   }
 
-  applyLinkedDynamicsStage(channels, length, sampleRate, {
-    thresholdDb: computeCompressorThresholdDb(thresholds),
-    ratio: COMPRESSOR_RATIO,
-    kneeDb: COMPRESSOR_KNEE_DB,
-    attackSec: COMPRESSOR_ATTACK_SEC,
-    releaseSec: COMPRESSOR_RELEASE_SEC,
-    lookaheadSec: COMPRESSOR_LOOKAHEAD_SEC,
-  });
-
-  const limiterCeilingLinear = 10 ** (thresholds.limiterCeilingDb / 20);
-  applyLinkedDynamicsStage(channels, length, sampleRate, {
-    thresholdDb: thresholds.limiterCeilingDb,
-    ratio: LIMITER_RATIO,
-    kneeDb: 0,
-    attackSec: LIMITER_ATTACK_SEC,
-    releaseSec: LIMITER_RELEASE_SEC,
-    lookaheadSec: LIMITER_LOOKAHEAD_SEC,
-    hardCeilingLinear: limiterCeilingLinear,
-  });
+  applyDynamicsAndLimiterChain(channels, length, sampleRate, thresholds);
 
   return createAudioBufferLike(channels, sampleRate);
 }
 
 /**
- * Stabilizes audio using the browser Web Audio `OfflineAudioContext` DSP graph when available.
- * Runs a post-render deterministic per-channel hard-clamp pass at `thresholds.limiterCeilingDb`
- * so peaks can never overshoot due to compressor auto-makeup gain, and falls back cleanly to
+ * Stabilizes audio using Web Audio `OfflineAudioContext` for Biquad EQ filters, followed by
+ * deterministic linked compressor/limiter stages (avoiding Web Audio `DynamicsCompressorNode`
+ * automatic makeup gain that would boost calm baselines). Falls back cleanly to
  * `stabilizePcmDeterministic` if `OfflineAudioContext` is unavailable or rejects buffer parameters.
  */
 export async function stabilizeAudioBuffer(
@@ -386,28 +395,22 @@ export async function stabilizeAudioBuffer(
     harshCut.Q.value = HARSH_PEAK_Q;
     harshCut.gain.value = thresholds.harshFreqCutDb;
 
-    const compressor = offlineCtx.createDynamicsCompressor();
-    compressor.threshold.value = computeCompressorThresholdDb(thresholds);
-    compressor.knee.value = COMPRESSOR_KNEE_DB;
-    compressor.ratio.value = COMPRESSOR_RATIO;
-    compressor.attack.value = COMPRESSOR_ATTACK_SEC;
-    compressor.release.value = COMPRESSOR_RELEASE_SEC;
-
-    const limiter = offlineCtx.createDynamicsCompressor();
-    limiter.threshold.value = thresholds.limiterCeilingDb;
-    limiter.knee.value = 0;
-    limiter.ratio.value = LIMITER_RATIO;
-    limiter.attack.value = LIMITER_ATTACK_SEC;
-    limiter.release.value = LIMITER_RELEASE_SEC;
-
     source.connect(highpass);
     highpass.connect(harshCut);
-    harshCut.connect(compressor);
-    compressor.connect(limiter);
-    limiter.connect(offlineCtx.destination);
+    harshCut.connect(offlineCtx.destination);
 
     source.start(0);
     const rendered = await offlineCtx.startRendering();
+    const renderedChannels: Float32Array[] = [];
+    for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+      renderedChannels.push(rendered.getChannelData(ch));
+    }
+    applyDynamicsAndLimiterChain(
+      renderedChannels,
+      rendered.length,
+      rendered.sampleRate,
+      thresholds
+    );
     const limiterCeilingLinear = 10 ** (thresholds.limiterCeilingDb / 20);
     clampBufferInPlace(rendered, limiterCeilingLinear);
     return rendered;
